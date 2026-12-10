@@ -1,0 +1,26 @@
+# BIRD mini-dev question_id, db_id: the 25 questions of the stored-values A/B
+1484 debit_card_specializing
+1486 debit_card_specializing
+1528 debit_card_specializing
+1323 student_club
+1399 student_club
+1426 student_club
+1275 thrombosis_prediction
+1058 european_football_2
+758 superhero
+766 superhero
+769 superhero
+565 codebase_community
+405 card_games
+415 card_games
+465 card_games
+469 card_games
+473 card_games
+530 card_games
+26 california_schools
+28 california_schools
+48 california_schools
+77 california_schools
+89 financial
+93 financial
+169 financial

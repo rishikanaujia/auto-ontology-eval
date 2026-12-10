@@ -134,6 +134,56 @@ def with_rollout_prefix(url: str, rollout_id: str | None) -> str:
     return url
 
 
+def _is_routed(url: str) -> bool:
+    return any(url.startswith(f"{root}/") for root in _routed_roots)
+
+
+# Experiment-only (stored-values A/B): an OpenAI-compatible gateway in front of
+# Claude returns tool calls that carry ``index`` and ``caller``.
+# The agent replays them on the next turn and Gym's strict message schema
+# rejects the request with a 422. Drop the fields Gym does not accept.
+_ASSISTANT_MESSAGE_KEYS = {
+    "role", "content", "tool_calls", "name", "refusal", "audio", "function_call"
+}
+_TOOL_CALL_KEYS = {"id", "type", "function"}
+_TOOL_CALL_FUNCTION_KEYS = {"name", "arguments"}
+
+
+def _strip_tool_call_extras(raw: bytes) -> bytes | None:
+    """*raw* without non-standard tool-call function fields, or None if unchanged."""
+    import json
+
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    changed = False
+    for message in payload.get("messages") or []:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "assistant":
+            # Ollama returns a model's thinking as ``reasoning``; Gym rejects it.
+            extra = set(message) - _ASSISTANT_MESSAGE_KEYS
+            for key in extra:
+                del message[key]
+            changed = changed or bool(extra)
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            for obj, allowed in (
+                (call, _TOOL_CALL_KEYS),
+                (call.get("function"), _TOOL_CALL_FUNCTION_KEYS),
+            ):
+                if isinstance(obj, dict):
+                    extra = set(obj) - allowed
+                    for key in extra:
+                        del obj[key]
+                    changed = changed or bool(extra)
+    return json.dumps(payload).encode() if changed else None
+
+
 def tag_rollout_requests() -> None:
     """Prefix every request to a routed server with the current rollout id.
 
@@ -154,6 +204,12 @@ def tag_rollout_requests() -> None:
         tagged = with_rollout_prefix(str(request.url), current_rollout_id())
         if tagged != str(request.url):
             request.url = httpx.URL(tagged)
+        if _is_routed(str(request.url)):
+            body = _strip_tool_call_extras(request.read())
+            if body is not None:
+                request._content = body
+                request.stream = httpx.ByteStream(body)
+                request.headers["Content-Length"] = str(len(body))
 
     def _wrap(send: Any, tag: Any) -> Any:
         def wrapped(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
@@ -165,10 +221,30 @@ def tag_rollout_requests() -> None:
 
     def _tag_requests(request: requests.PreparedRequest) -> None:
         request.url = with_rollout_prefix(str(request.url), current_rollout_id())
+        if _is_routed(str(request.url)) and request.body:
+            raw = request.body if isinstance(request.body, bytes) else str(request.body).encode()
+            body = _strip_tool_call_extras(raw)
+            if body is not None:
+                request.prepare_body(data=body, files=None)
+
+    # Experiment-only (stored-values A/B): ChatNVIDIA passes its own 60 s timeout
+    # on every request, which a slow local model exceeds once the ReAct prompt
+    # grows. SV_ROUTED_READ_TIMEOUT_S overrides it for routed calls only.
+    def _wrap_requests(send: Any) -> Any:
+        tagged = _wrap(send, _tag_requests)
+
+        def wrapped(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+            override = os.environ.get("SV_ROUTED_READ_TIMEOUT_S")
+            if override and _is_routed(str(request.url)):
+                kwargs["timeout"] = float(override)
+            return tagged(self, request, *args, **kwargs)
+
+        wrapped._gym_rollout_tagged = True  # type: ignore[attr-defined]
+        return wrapped
 
     httpx.Client.send = _wrap(httpx.Client.send, _tag_httpx)  # type: ignore[method-assign]
     httpx.AsyncClient.send = _wrap(httpx.AsyncClient.send, _tag_httpx)  # type: ignore[method-assign]
-    requests.Session.send = _wrap(requests.Session.send, _tag_requests)  # type: ignore[method-assign]
+    requests.Session.send = _wrap_requests(requests.Session.send)  # type: ignore[method-assign]
 
 
 def captured_usage(rollout_id: str | None) -> dict[str, int]:
